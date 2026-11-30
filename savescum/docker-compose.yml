@@ -1,0 +1,57 @@
+name: valkey-aof-hunt
+
+services:
+  valkey:
+    image: valkey/valkey:latest
+    user: "0:0"
+    entrypoint: ["valkey-server"]
+    command:
+      - --dir
+      - /data
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - always
+      - --aof-use-rdb-preamble
+      - "yes"
+      - --no-appendfsync-on-rewrite
+      - "no"
+      - --auto-aof-rewrite-percentage
+      - "50"
+      - --auto-aof-rewrite-min-size
+      - 64kb
+      - --save
+      - ""
+      - --protected-mode
+      - "no"
+    volumes:
+      - valkey_data:/data
+    ports:
+      - "6379:6379"
+
+  driver:
+    build:
+      context: ./driver
+      dockerfile: Dockerfile
+    environment:
+      VALKEY_HOST: "valkey"
+      VALKEY_PORT: "6379"
+    depends_on:
+      valkey:
+        condition: service_started
+    labels:
+      savescum.role: driver
+      savescum.setup_complete: manual
+      savescum.faults.target: "false"
+      savescum.faults.initial_delay_ms: "200"
+      savescum.faults.min_interval_ms: "300"
+      savescum.faults.max_interval_ms: "1000"
+      savescum.faults.restart_delay_ms: "150"
+      savescum.faults.clock_jump_min_ms: "2000"
+      savescum.faults.clock_jump_max_ms: "15000"
+      savescum.faults.power_loss_mode: "mixed"
+      savescum.faults.power_loss_volume_mib: "64"
+      savescum.faults.swarm: "true"
+
+volumes:
+  valkey_data: {}
