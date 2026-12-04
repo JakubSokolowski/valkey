@@ -171,9 +171,10 @@ async function initAccounts(): Promise<void> {
 
 await waitForReady();
 await initAccounts();
+const prepared = await sdk.prepareWorkload({ defaultEngine: "swarm" });
 sdk.setupComplete();
 await sdk.flush();
-console.log("driver: setup_complete sent, starting Valkey AOF workload");
+console.log(`driver: setup_complete sent, starting Valkey AOF ${prepared.engine} workload`);
 
 const TRANSFER_LUA = `
 local f = tonumber(redis.call('GET', KEYS[1]) or '0')
@@ -406,28 +407,109 @@ async function opVerify(workerId: number): Promise<void> {
   }
 }
 
-async function workerLoop(workerId: number): Promise<void> {
+const WORKLOAD_FEATURES = [
+  "durable_set",
+  "mono_incr",
+  "transfers",
+  "slot_lifecycle",
+  "bgrewriteaof",
+] as const;
+type WorkloadFeature = (typeof WORKLOAD_FEATURES)[number];
+
+async function workerLoop(
+  workerId: number,
+  enabled: Record<WorkloadFeature, boolean>
+): Promise<void> {
   while (true) {
-    const roll = sdk.randomInt(100);
-    if (roll < 32) {
-      await opSetDurable(workerId);
-    } else if (roll < 52) {
-      await opMonoIncr(workerId);
-    } else if (roll < 68) {
-      await opTransfer(workerId);
-    } else if (roll < 78) {
-      await opSlotLifecycle(workerId);
-    } else if (roll < 84) {
-      await opBgRewriteAof(workerId);
-    } else {
-      await opVerify(workerId);
-    }
+    const weighted: Array<readonly [number, () => Promise<void>]> = [];
+    if (enabled.durable_set) weighted.push([32, () => opSetDurable(workerId)]);
+    if (enabled.mono_incr) weighted.push([20, () => opMonoIncr(workerId)]);
+    if (enabled.transfers) weighted.push([16, () => opTransfer(workerId)]);
+    if (enabled.slot_lifecycle) weighted.push([10, () => opSlotLifecycle(workerId)]);
+    if (enabled.bgrewriteaof) weighted.push([6, () => opBgRewriteAof(workerId)]);
+    weighted.push([16, () => opVerify(workerId)]);
+    const action = sdk.drawWeighted(weighted);
+    await action();
     await Bun.sleep(sdk.randomInt(8) + 2);
   }
 }
 
-const workers: Promise<void>[] = [];
-for (let w = 1; w <= WORKER_COUNT; w++) {
-  workers.push(workerLoop(w));
+if (prepared.engine === "legacy") {
+  sdk.explore("workload_engine", "legacy");
+  const allOn: Record<WorkloadFeature, boolean> = {
+    durable_set: true,
+    mono_incr: true,
+    transfers: true,
+    slot_lifecycle: true,
+    bgrewriteaof: true,
+  };
+  await Promise.all(
+    Array.from({ length: WORKER_COUNT }, (_, i) => workerLoop(i + 1, allOn))
+  );
+} else if (prepared.engine === "swarm") {
+  sdk.explore("workload_engine", "swarm");
+  const features = sdk.swarmFeatures(WORKLOAD_FEATURES, {
+    minActive: 2,
+    allOnProbability: 0.15,
+  });
+  await Promise.all(
+    Array.from({ length: WORKER_COUNT }, (_, i) => workerLoop(i + 1, features))
+  );
+} else {
+  await sdk.runWorkload({
+    prepared,
+    stepCount: 1000,
+    initialState: () => ({ step: 0 }),
+    rules: {
+      durable_set: {
+        weight: 3,
+        apply: async (ctx, s) => {
+          const w = ctx.drawInt(1, WORKER_COUNT);
+          await opSetDurable(w);
+          s.step += 1;
+        },
+      },
+      mono_incr: {
+        weight: 2,
+        apply: async (ctx, s) => {
+          const w = ctx.drawInt(1, WORKER_COUNT);
+          await opMonoIncr(w);
+          s.step += 1;
+        },
+      },
+      transfers: {
+        weight: 2,
+        apply: async (ctx, s) => {
+          const w = ctx.drawInt(1, WORKER_COUNT);
+          await opTransfer(w);
+          s.step += 1;
+        },
+      },
+      slot_lifecycle: {
+        weight: 1,
+        apply: async (ctx, s) => {
+          const w = ctx.drawInt(1, WORKER_COUNT);
+          await opSlotLifecycle(w);
+          s.step += 1;
+        },
+      },
+      bgrewriteaof: {
+        weight: 1,
+        apply: async (ctx, s) => {
+          const w = ctx.drawInt(1, WORKER_COUNT);
+          await opBgRewriteAof(w);
+          s.step += 1;
+        },
+      },
+    },
+    invariants: {
+      verify: {
+        pauseFaults: true,
+        check: async (ctx) => {
+          const w = ctx.drawInt(1, WORKER_COUNT);
+          await opVerify(w);
+        },
+      },
+    },
+  });
 }
-await Promise.all(workers);
