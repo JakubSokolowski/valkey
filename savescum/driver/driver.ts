@@ -1,5 +1,5 @@
 import * as net from "node:net";
-import * as sdk from "./savescum.ts";
+import * as sdk from "@jakubsokolowski/savescum";
 
 const HOST = process.env.VALKEY_HOST ?? "valkey";
 const PORT = Number(process.env.VALKEY_PORT ?? "6379");
