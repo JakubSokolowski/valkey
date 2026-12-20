@@ -1,0 +1,226 @@
+name: valkey-replication-ha
+
+x-valkey-env: &valkey-env
+  ASAN_OPTIONS: "exitcode=66:abort_on_error=0:detect_leaks=0:detect_odr_violation=0:allocator_may_return_null=1:quarantine_size_mb=16:symbolize=1:print_stats=0"
+  UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1:exitcode=66"
+  ASAN_SYMBOLIZER_PATH: "/usr/bin/llvm-symbolizer"
+
+x-valkey-labels: &valkey-labels
+  savescum.faults.assert_graceful_shutdown: "true"
+  savescum.oracles.log_patterns: "runtime"
+  savescum.oracles.log_pattern.custom: "BUG REPORT START,ASSERTION FAILED"
+  savescum.resources: "true"
+  savescum.resources.interval_ms: "500"
+  savescum.resources.max_fd_growth: "96"
+  savescum.resources.max_thread_growth: "16"
+  savescum.resources.max_rss_growth_mib: "160"
+
+x-sentinel-labels: &sentinel-labels
+  savescum.faults.assert_graceful_shutdown: "true"
+  savescum.oracles.log_patterns: "runtime"
+  savescum.oracles.log_pattern.custom: "BUG REPORT START,ASSERTION FAILED"
+  savescum.resources: "true"
+  savescum.resources.interval_ms: "500"
+  savescum.resources.max_fd_growth: "96"
+  savescum.resources.max_thread_growth: "16"
+  savescum.resources.max_rss_growth_mib: "128"
+
+services:
+  valkey1:
+    build:
+      context: ../..
+      dockerfile: savescum/valkey/Dockerfile
+    user: "0:0"
+    entrypoint: ["/usr/local/bin/entrypoint-node.sh"]
+    environment:
+      <<: *valkey-env
+      VALKEY_INITIAL_ROLE: "primary"
+      VALKEY_ANNOUNCE_HOST: "valkey1"
+    volumes:
+      - valkey1_data:/data
+    ports:
+      - "6379"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 6379"]
+      interval: 200ms
+      timeout: 1s
+      retries: 80
+    labels:
+      <<: *valkey-labels
+
+  valkey2:
+    build:
+      context: ../..
+      dockerfile: savescum/valkey/Dockerfile
+    user: "0:0"
+    entrypoint: ["/usr/local/bin/entrypoint-node.sh"]
+    environment:
+      <<: *valkey-env
+      VALKEY_INITIAL_ROLE: "replica"
+      VALKEY_INITIAL_PRIMARY: "valkey1"
+      VALKEY_ANNOUNCE_HOST: "valkey2"
+    depends_on:
+      valkey1:
+        condition: service_healthy
+    volumes:
+      - valkey2_data:/data
+    ports:
+      - "6379"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 6379"]
+      interval: 200ms
+      timeout: 1s
+      retries: 80
+    labels:
+      <<: *valkey-labels
+
+  valkey3:
+    build:
+      context: ../..
+      dockerfile: savescum/valkey/Dockerfile
+    user: "0:0"
+    entrypoint: ["/usr/local/bin/entrypoint-node.sh"]
+    environment:
+      <<: *valkey-env
+      VALKEY_INITIAL_ROLE: "replica"
+      VALKEY_INITIAL_PRIMARY: "valkey1"
+      VALKEY_ANNOUNCE_HOST: "valkey3"
+    depends_on:
+      valkey1:
+        condition: service_healthy
+    volumes:
+      - valkey3_data:/data
+    ports:
+      - "6379"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 6379"]
+      interval: 200ms
+      timeout: 1s
+      retries: 80
+    labels:
+      <<: *valkey-labels
+
+  sentinel1:
+    build:
+      context: ../..
+      dockerfile: savescum/valkey/Dockerfile
+    user: "0:0"
+    entrypoint: ["/usr/local/bin/entrypoint-sentinel.sh"]
+    environment:
+      <<: *valkey-env
+      VALKEY_INITIAL_PRIMARY: "valkey1"
+      SENTINEL_ANNOUNCE_HOST: "sentinel1"
+    depends_on:
+      valkey1:
+        condition: service_healthy
+      valkey2:
+        condition: service_healthy
+      valkey3:
+        condition: service_healthy
+    volumes:
+      - sentinel1_data:/data
+    ports:
+      - "26379"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 26379"]
+      interval: 200ms
+      timeout: 1s
+      retries: 80
+    labels:
+      <<: *sentinel-labels
+
+  sentinel2:
+    build:
+      context: ../..
+      dockerfile: savescum/valkey/Dockerfile
+    user: "0:0"
+    entrypoint: ["/usr/local/bin/entrypoint-sentinel.sh"]
+    environment:
+      <<: *valkey-env
+      VALKEY_INITIAL_PRIMARY: "valkey1"
+      SENTINEL_ANNOUNCE_HOST: "sentinel2"
+    depends_on:
+      valkey1:
+        condition: service_healthy
+      valkey2:
+        condition: service_healthy
+      valkey3:
+        condition: service_healthy
+    volumes:
+      - sentinel2_data:/data
+    ports:
+      - "26379"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 26379"]
+      interval: 200ms
+      timeout: 1s
+      retries: 80
+    labels:
+      <<: *sentinel-labels
+
+  sentinel3:
+    build:
+      context: ../..
+      dockerfile: savescum/valkey/Dockerfile
+    user: "0:0"
+    entrypoint: ["/usr/local/bin/entrypoint-sentinel.sh"]
+    environment:
+      <<: *valkey-env
+      VALKEY_INITIAL_PRIMARY: "valkey1"
+      SENTINEL_ANNOUNCE_HOST: "sentinel3"
+    depends_on:
+      valkey1:
+        condition: service_healthy
+      valkey2:
+        condition: service_healthy
+      valkey3:
+        condition: service_healthy
+    volumes:
+      - sentinel3_data:/data
+    ports:
+      - "26379"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 26379"]
+      interval: 200ms
+      timeout: 1s
+      retries: 80
+    labels:
+      <<: *sentinel-labels
+
+  driver:
+    build:
+      context: ../driver
+      dockerfile: Dockerfile
+    command: ["/app/repl_driver.ts"]
+    environment:
+      VALKEY_NODES: "valkey1:6379,valkey2:6379,valkey3:6379"
+      SENTINEL_NODES: "sentinel1:26379,sentinel2:26379,sentinel3:26379"
+    depends_on:
+      sentinel1:
+        condition: service_healthy
+      sentinel2:
+        condition: service_healthy
+      sentinel3:
+        condition: service_healthy
+    labels:
+      savescum.role: driver
+      savescum.setup_complete: manual
+      savescum.faults.target: "false"
+      savescum.faults.initial_delay_ms: "300"
+      savescum.faults.min_interval_ms: "400"
+      savescum.faults.max_interval_ms: "1400"
+      savescum.faults.restart_delay_ms: "200"
+      savescum.faults.sigterm_grace_ms: "3500"
+      savescum.faults.clock_jump_min_ms: "2000"
+      savescum.faults.clock_jump_max_ms: "15000"
+      savescum.faults.power_loss_mode: "mixed"
+      savescum.faults.power_loss_volume_mib: "48"
+      savescum.faults.swarm: "true"
+
+volumes:
+  valkey1_data: {}
+  valkey2_data: {}
+  valkey3_data: {}
+  sentinel1_data: {}
+  sentinel2_data: {}
+  sentinel3_data: {}

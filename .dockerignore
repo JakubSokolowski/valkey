@@ -1,0 +1,7 @@
+.git
+.github
+tests
+design-docs
+utils
+savescum/driver
+savescum/replication/driver

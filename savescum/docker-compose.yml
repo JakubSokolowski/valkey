@@ -2,9 +2,15 @@ name: valkey-aof-hunt
 
 services:
   valkey:
-    image: valkey/valkey:latest
+    build:
+      context: ..
+      dockerfile: savescum/valkey/Dockerfile
     user: "0:0"
-    entrypoint: ["valkey-server"]
+    entrypoint: ["/usr/local/bin/valkey-server"]
+    environment:
+      ASAN_OPTIONS: "exitcode=66:abort_on_error=0:detect_leaks=0:detect_odr_violation=0:allocator_may_return_null=1:quarantine_size_mb=16:symbolize=1:print_stats=0"
+      UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1:exitcode=66"
+      ASAN_SYMBOLIZER_PATH: "/usr/bin/llvm-symbolizer"
     command:
       - --dir
       - /data
@@ -19,26 +25,65 @@ services:
       - --auto-aof-rewrite-percentage
       - "50"
       - --auto-aof-rewrite-min-size
-      - 64kb
+      - 32kb
       - --save
-      - ""
+      - "60 100"
+      - --rdbchecksum
+      - "yes"
+      - --hash-max-listpack-entries
+      - "8"
+      - --hash-max-listpack-value
+      - "32"
+      - --list-max-listpack-size
+      - "4"
+      - --list-compress-depth
+      - "1"
+      - --set-max-intset-entries
+      - "4"
+      - --set-max-listpack-entries
+      - "6"
+      - --zset-max-listpack-entries
+      - "6"
+      - --zset-max-listpack-value
+      - "24"
+      - --stream-node-max-entries
+      - "4"
+      - --stream-node-max-bytes
+      - "256"
+      - --shutdown-timeout
+      - "1"
       - --protected-mode
       - "no"
     volumes:
       - valkey_data:/data
     ports:
       - "6379:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 6379"]
+      interval: 200ms
+      timeout: 1s
+      retries: 60
+    labels:
+      savescum.faults.assert_graceful_shutdown: "true"
+      savescum.oracles.log_patterns: "runtime"
+      savescum.oracles.log_pattern.custom: "BUG REPORT START,ASSERTION FAILED"
+      savescum.resources: "true"
+      savescum.resources.interval_ms: "250"
+      savescum.resources.max_fd_growth: "96"
+      savescum.resources.max_thread_growth: "16"
+      savescum.resources.max_rss_growth_mib: "160"
 
   driver:
     build:
       context: ./driver
       dockerfile: Dockerfile
+    command: ["/app/driver.ts"]
     environment:
       VALKEY_HOST: "valkey"
       VALKEY_PORT: "6379"
     depends_on:
       valkey:
-        condition: service_started
+        condition: service_healthy
     labels:
       savescum.role: driver
       savescum.setup_complete: manual
@@ -47,6 +92,7 @@ services:
       savescum.faults.min_interval_ms: "300"
       savescum.faults.max_interval_ms: "1000"
       savescum.faults.restart_delay_ms: "150"
+      savescum.faults.sigterm_grace_ms: "3000"
       savescum.faults.clock_jump_min_ms: "2000"
       savescum.faults.clock_jump_max_ms: "15000"
       savescum.faults.power_loss_mode: "mixed"
