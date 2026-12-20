@@ -342,8 +342,10 @@ export class HashOracle {
           assertionId: "valkey_hash_field_durable",
           detail: `key=${key}_field=${field}_missing`,
         });
-      } else {
-        f.hasTtl = false;
+      } else if (!f.hasTtl) {
+        // Only resolve non-TTL fields to permanently absent: Valkey's HGETALL skips
+        // expired volatile fields without deleting them, so a backward clock jump
+        // can make an un-purged HEXPIRE field visible again with its written value.
         f.possible = new Set<string | null>([null]);
       }
     }

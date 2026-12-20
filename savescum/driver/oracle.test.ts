@@ -102,18 +102,24 @@ describe("HashOracle", () => {
     expect(vanished.violations[0]?.assertionId).toBe("valkey_hash_field_durable");
   });
 
-  test("HEXPIRE field expiring resolves cleanly to absent", () => {
+  test("HEXPIRE field hidden by forward clock jump may reappear with intact value after backward clock jump, but never corrupted", () => {
     const o = new HashOracle();
     o.hsetAck("h:2", [
       ["keep", "solid"],
       ["ttl:2", "ephemeral"],
     ]);
     o.hexpireApplied("h:2", "ttl:2");
+    // Forward clock jump: HGETALL skips expired field without deleting it
     expect(o.verify("h:2", { keep: "solid" }).ok).toBe(true);
-    // Once expired and resolved, it must not resurrect!
-    const resurrected = o.verify("h:2", { keep: "solid", "ttl:2": "ephemeral" });
-    expect(resurrected.ok).toBe(false);
-    expect(resurrected.violations[0]?.assertionId).toBe("valkey_hash_field_intact");
+    // Backward clock jump: intact original value is still valid
+    expect(o.verify("h:2", { keep: "solid", "ttl:2": "ephemeral" }).ok).toBe(true);
+    // Corrupted value is still rejected
+    const corrupted = o.verify("h:2", { keep: "solid", "ttl:2": "corrupted" });
+    expect(corrupted.ok).toBe(false);
+    expect(corrupted.violations[0]?.assertionId).toBe("valkey_hash_field_intact");
+    // Explicit HDEL resolves permanently absent so resurrection is caught
+    o.hdelAck("h:2", ["ttl:2"]);
+    expect(o.verify("h:2", { keep: "solid", "ttl:2": "ephemeral" }).ok).toBe(false);
   });
 });
 
