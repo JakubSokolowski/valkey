@@ -16,6 +16,8 @@ export interface SentinelMasterView {
   masterHost: string;
   masterPort: number;
   configEpoch: number;
+  /** True when Sentinel `flags` contains `failover_in_progress` (before +switch-master swaps addr). */
+  failoverInProgress?: boolean;
 }
 
 export interface QuorumPrimary {
@@ -54,6 +56,11 @@ export class SentinelEpochOracle {
 
     for (const view of views) {
       if (!view) continue;
+      // During SRI_FAILOVER_IN_PROGRESS (sentinel.c:2654), the leader Sentinel sets
+      // primary->config_epoch = failover_epoch before +switch-master updates primary->addr
+      // to the promoted replica. Skip transitional failover_in_progress views.
+      if (view.failoverInProgress) continue;
+
       const addr = `${view.masterHost}:${view.masterPort}`;
       if (view.configEpoch > this.maxEpoch) {
         this.maxEpoch = view.configEpoch;

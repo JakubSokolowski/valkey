@@ -28,6 +28,32 @@ describe("SentinelEpochOracle", () => {
     expect(two.quorumPrimary?.configEpoch).toBe(1);
   });
 
+  test("ignores transitional failover_in_progress views before +switch-master completes", () => {
+    const o = new SentinelEpochOracle();
+    // Leader sets config_epoch=1 while primary->addr is still valkey1 and failover_in_progress is set
+    const mid = o.observe([
+      {
+        sentinel: "s1",
+        masterHost: "valkey1",
+        masterPort: 6379,
+        configEpoch: 1,
+        failoverInProgress: true,
+      },
+      { sentinel: "s2", masterHost: "valkey1", masterPort: 6379, configEpoch: 0 },
+      { sentinel: "s3", masterHost: "valkey1", masterPort: 6379, configEpoch: 0 },
+    ]);
+    expect(mid.result.ok).toBe(true);
+
+    // Once +switch-master completes, Sentinels settle on valkey2 at epoch 1 cleanly
+    const after = o.observe([
+      { sentinel: "s1", masterHost: "valkey2", masterPort: 6379, configEpoch: 1 },
+      { sentinel: "s2", masterHost: "valkey2", masterPort: 6379, configEpoch: 1 },
+      { sentinel: "s3", masterHost: "valkey2", masterPort: 6379, configEpoch: 1 },
+    ]);
+    expect(after.result.ok).toBe(true);
+    expect(after.quorumPrimary?.host).toBe("valkey2");
+  });
+
   test("detects split-brain when two primaries share the same config_epoch > 0", () => {
     const o = new SentinelEpochOracle();
     const res = o.observe([

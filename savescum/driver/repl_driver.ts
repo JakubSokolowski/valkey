@@ -138,11 +138,13 @@ async function querySentinelMaster(
   const epoch = Number(rec["config-epoch"] ?? "0");
   const port = Number(rec.port);
   if (!Number.isFinite(epoch) || !Number.isFinite(port)) return null;
+  const flags = rec.flags ?? "";
   return {
     sentinel: sentinelHost,
     masterHost: rec.ip,
     masterPort: port,
     configEpoch: epoch,
+    failoverInProgress: flags.includes("failover_in_progress"),
   };
 }
 
