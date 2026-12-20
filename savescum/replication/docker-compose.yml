@@ -1,30 +1,5 @@
 name: valkey-replication-ha
 
-x-valkey-env: &valkey-env
-  ASAN_OPTIONS: "exitcode=66:abort_on_error=0:detect_leaks=0:detect_odr_violation=0:allocator_may_return_null=1:quarantine_size_mb=16:symbolize=1:print_stats=0"
-  UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1:exitcode=66"
-  ASAN_SYMBOLIZER_PATH: "/usr/bin/llvm-symbolizer"
-
-x-valkey-labels: &valkey-labels
-  savescum.faults.assert_graceful_shutdown: "true"
-  savescum.oracles.log_patterns: "runtime"
-  savescum.oracles.log_pattern.custom: "BUG REPORT START,ASSERTION FAILED"
-  savescum.resources: "true"
-  savescum.resources.interval_ms: "500"
-  savescum.resources.max_fd_growth: "96"
-  savescum.resources.max_thread_growth: "16"
-  savescum.resources.max_rss_growth_mib: "160"
-
-x-sentinel-labels: &sentinel-labels
-  savescum.faults.assert_graceful_shutdown: "true"
-  savescum.oracles.log_patterns: "runtime"
-  savescum.oracles.log_pattern.custom: "BUG REPORT START,ASSERTION FAILED"
-  savescum.resources: "true"
-  savescum.resources.interval_ms: "500"
-  savescum.resources.max_fd_growth: "96"
-  savescum.resources.max_thread_growth: "16"
-  savescum.resources.max_rss_growth_mib: "128"
-
 services:
   valkey1:
     build:
@@ -33,7 +8,9 @@ services:
     user: "0:0"
     entrypoint: ["/usr/local/bin/entrypoint-node.sh"]
     environment:
-      <<: *valkey-env
+      ASAN_OPTIONS: "exitcode=66:abort_on_error=0:detect_leaks=0:detect_odr_violation=0:allocator_may_return_null=1:quarantine_size_mb=16:symbolize=1:print_stats=0"
+      UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1:exitcode=66"
+      ASAN_SYMBOLIZER_PATH: "/usr/bin/llvm-symbolizer"
       VALKEY_INITIAL_ROLE: "primary"
       VALKEY_ANNOUNCE_HOST: "valkey1"
     volumes:
@@ -46,7 +23,14 @@ services:
       timeout: 1s
       retries: 80
     labels:
-      <<: *valkey-labels
+      savescum.faults.assert_graceful_shutdown: "true"
+      savescum.oracles.log_patterns: "runtime"
+      savescum.oracles.log_pattern.custom: "BUG REPORT START,ASSERTION FAILED"
+      savescum.resources: "true"
+      savescum.resources.interval_ms: "500"
+      savescum.resources.max_fd_growth: "96"
+      savescum.resources.max_thread_growth: "16"
+      savescum.resources.max_rss_growth_mib: "160"
 
   valkey2:
     build:
@@ -55,7 +39,9 @@ services:
     user: "0:0"
     entrypoint: ["/usr/local/bin/entrypoint-node.sh"]
     environment:
-      <<: *valkey-env
+      ASAN_OPTIONS: "exitcode=66:abort_on_error=0:detect_leaks=0:detect_odr_violation=0:allocator_may_return_null=1:quarantine_size_mb=16:symbolize=1:print_stats=0"
+      UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1:exitcode=66"
+      ASAN_SYMBOLIZER_PATH: "/usr/bin/llvm-symbolizer"
       VALKEY_INITIAL_ROLE: "replica"
       VALKEY_INITIAL_PRIMARY: "valkey1"
       VALKEY_ANNOUNCE_HOST: "valkey2"
@@ -72,7 +58,14 @@ services:
       timeout: 1s
       retries: 80
     labels:
-      <<: *valkey-labels
+      savescum.faults.assert_graceful_shutdown: "true"
+      savescum.oracles.log_patterns: "runtime"
+      savescum.oracles.log_pattern.custom: "BUG REPORT START,ASSERTION FAILED"
+      savescum.resources: "true"
+      savescum.resources.interval_ms: "500"
+      savescum.resources.max_fd_growth: "96"
+      savescum.resources.max_thread_growth: "16"
+      savescum.resources.max_rss_growth_mib: "160"
 
   valkey3:
     build:
@@ -81,7 +74,9 @@ services:
     user: "0:0"
     entrypoint: ["/usr/local/bin/entrypoint-node.sh"]
     environment:
-      <<: *valkey-env
+      ASAN_OPTIONS: "exitcode=66:abort_on_error=0:detect_leaks=0:detect_odr_violation=0:allocator_may_return_null=1:quarantine_size_mb=16:symbolize=1:print_stats=0"
+      UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1:exitcode=66"
+      ASAN_SYMBOLIZER_PATH: "/usr/bin/llvm-symbolizer"
       VALKEY_INITIAL_ROLE: "replica"
       VALKEY_INITIAL_PRIMARY: "valkey1"
       VALKEY_ANNOUNCE_HOST: "valkey3"
@@ -98,7 +93,14 @@ services:
       timeout: 1s
       retries: 80
     labels:
-      <<: *valkey-labels
+      savescum.faults.assert_graceful_shutdown: "true"
+      savescum.oracles.log_patterns: "runtime"
+      savescum.oracles.log_pattern.custom: "BUG REPORT START,ASSERTION FAILED"
+      savescum.resources: "true"
+      savescum.resources.interval_ms: "500"
+      savescum.resources.max_fd_growth: "96"
+      savescum.resources.max_thread_growth: "16"
+      savescum.resources.max_rss_growth_mib: "160"
 
   sentinel1:
     build:
@@ -107,7 +109,9 @@ services:
     user: "0:0"
     entrypoint: ["/usr/local/bin/entrypoint-sentinel.sh"]
     environment:
-      <<: *valkey-env
+      ASAN_OPTIONS: "exitcode=66:abort_on_error=0:detect_leaks=0:detect_odr_violation=0:allocator_may_return_null=1:quarantine_size_mb=16:symbolize=1:print_stats=0"
+      UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1:exitcode=66"
+      ASAN_SYMBOLIZER_PATH: "/usr/bin/llvm-symbolizer"
       VALKEY_INITIAL_PRIMARY: "valkey1"
       SENTINEL_ANNOUNCE_HOST: "sentinel1"
     depends_on:
@@ -127,7 +131,14 @@ services:
       timeout: 1s
       retries: 80
     labels:
-      <<: *sentinel-labels
+      savescum.faults.assert_graceful_shutdown: "true"
+      savescum.oracles.log_patterns: "runtime"
+      savescum.oracles.log_pattern.custom: "BUG REPORT START,ASSERTION FAILED"
+      savescum.resources: "true"
+      savescum.resources.interval_ms: "500"
+      savescum.resources.max_fd_growth: "96"
+      savescum.resources.max_thread_growth: "16"
+      savescum.resources.max_rss_growth_mib: "128"
 
   sentinel2:
     build:
@@ -136,7 +147,9 @@ services:
     user: "0:0"
     entrypoint: ["/usr/local/bin/entrypoint-sentinel.sh"]
     environment:
-      <<: *valkey-env
+      ASAN_OPTIONS: "exitcode=66:abort_on_error=0:detect_leaks=0:detect_odr_violation=0:allocator_may_return_null=1:quarantine_size_mb=16:symbolize=1:print_stats=0"
+      UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1:exitcode=66"
+      ASAN_SYMBOLIZER_PATH: "/usr/bin/llvm-symbolizer"
       VALKEY_INITIAL_PRIMARY: "valkey1"
       SENTINEL_ANNOUNCE_HOST: "sentinel2"
     depends_on:
@@ -156,7 +169,14 @@ services:
       timeout: 1s
       retries: 80
     labels:
-      <<: *sentinel-labels
+      savescum.faults.assert_graceful_shutdown: "true"
+      savescum.oracles.log_patterns: "runtime"
+      savescum.oracles.log_pattern.custom: "BUG REPORT START,ASSERTION FAILED"
+      savescum.resources: "true"
+      savescum.resources.interval_ms: "500"
+      savescum.resources.max_fd_growth: "96"
+      savescum.resources.max_thread_growth: "16"
+      savescum.resources.max_rss_growth_mib: "128"
 
   sentinel3:
     build:
@@ -165,7 +185,9 @@ services:
     user: "0:0"
     entrypoint: ["/usr/local/bin/entrypoint-sentinel.sh"]
     environment:
-      <<: *valkey-env
+      ASAN_OPTIONS: "exitcode=66:abort_on_error=0:detect_leaks=0:detect_odr_violation=0:allocator_may_return_null=1:quarantine_size_mb=16:symbolize=1:print_stats=0"
+      UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1:exitcode=66"
+      ASAN_SYMBOLIZER_PATH: "/usr/bin/llvm-symbolizer"
       VALKEY_INITIAL_PRIMARY: "valkey1"
       SENTINEL_ANNOUNCE_HOST: "sentinel3"
     depends_on:
@@ -185,7 +207,14 @@ services:
       timeout: 1s
       retries: 80
     labels:
-      <<: *sentinel-labels
+      savescum.faults.assert_graceful_shutdown: "true"
+      savescum.oracles.log_patterns: "runtime"
+      savescum.oracles.log_pattern.custom: "BUG REPORT START,ASSERTION FAILED"
+      savescum.resources: "true"
+      savescum.resources.interval_ms: "500"
+      savescum.resources.max_fd_growth: "96"
+      savescum.resources.max_thread_growth: "16"
+      savescum.resources.max_rss_growth_mib: "128"
 
   driver:
     build:
