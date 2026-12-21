@@ -525,7 +525,13 @@ void markRewrittenIncrAofAsHistory(aofManifest *am) {
     am->dirty = 1;
 }
 
-/* Write the formatted manifest string to disk. */
+#define AOF_MANIFEST_DIR_FSYNC_ERR 1
+
+/* Write the formatted manifest string to disk.
+ * Returns C_OK on full persistence, C_ERR if an error occurred before the
+ * manifest rename took effect, or AOF_MANIFEST_DIR_FSYNC_ERR if rename()
+ * succeeded but fsyncFileDir() failed (the on-disk manifest already references
+ * the new files, so callers must not unlink them). */
 int writeAofManifestFile(sds buf) {
     int ret = C_OK;
     ssize_t nwritten;
@@ -581,7 +587,7 @@ int writeAofManifestFile(sds buf) {
     if (fsyncFileDir(am_filepath) == -1) {
         serverLog(LL_WARNING, "Fail to fsync AOF directory %s: %s.", am_filepath, strerror(errno));
 
-        ret = C_ERR;
+        ret = AOF_MANIFEST_DIR_FSYNC_ERR;
         goto cleanup;
     }
 
@@ -804,7 +810,9 @@ int openNewIncrAofForAppend(void) {
     }
 
     if (temp_am) {
-        /* Persist AOF Manifest. */
+        /* Persist AOF Manifest. If rename succeeded but directory fsync failed
+         * (AOF_MANIFEST_DIR_FSYNC_ERR), the on-disk manifest already includes
+         * the new INCR file, so adopt it and keep dirty=1 to retry syncing. */
         if (persistAofManifest(temp_am) == C_ERR) {
             goto cleanup;
         }
@@ -1057,14 +1065,19 @@ int restartAOFWithSyncRdb(void) {
         goto cleanup;
     }
 
-    if (persistAofManifest(temp_am) == C_ERR) {
+    int persist_ret = persistAofManifest(temp_am);
+    if (persist_ret == C_ERR) {
         goto cleanup;
     }
 
     aofManifestFreeAndUpdate(temp_am);
     temp_am = NULL;
 
-    aofDelHistoryFiles();
+    /* Only unlink history files once the new manifest is durably synced to the
+     * directory so a crash cannot revert to an older manifest with missing files. */
+    if (persist_ret == C_OK) {
+        aofDelHistoryFiles();
+    }
 
     sdsfree(new_base_filepath);
     new_base_filepath = NULL;
@@ -1375,10 +1388,20 @@ try_fsync:
          * the AOF fsync policy is 'always', we should exit if failed to fsync
          * AOF (see comment next to the exit(1) after write error above). */
         if (valkey_fsync(server.aof_fd) == -1) {
+            int fsync_errno = errno;
+            /* Roll back un-fsynced bytes so failed writeback does not leave an
+             * extended file size with zero-filled blocks on restart. */
+            if (server.aof_last_incr_fsync_offset >= 0 &&
+                server.aof_last_incr_fsync_offset < server.aof_last_incr_size &&
+                ftruncate(server.aof_fd, server.aof_last_incr_fsync_offset) == -1) {
+                serverLog(LL_WARNING,
+                          "Could not truncate AOF file back to last fsynced offset %lld after fsync error: %s",
+                          (long long)server.aof_last_incr_fsync_offset, strerror(errno));
+            }
             serverLog(LL_WARNING,
                       "Can't persist AOF for fsync error when the "
                       "AOF fsync policy is 'always': %s. Exiting...",
-                      strerror(errno));
+                      strerror(fsync_errno));
             exit(1);
         }
         latencyEndMonitor(latency);
@@ -1706,6 +1729,132 @@ loadCommandResult loadCommandFromArgv(client *fakeClient, robj **argv, int argc,
     return res;
 }
 
+typedef struct {
+    FILE *fp;
+    off_t end_pos;
+} aofBoundedReaderCtx;
+
+static size_t aofBoundedFileReader(void *ctx, void *buf, size_t len) {
+    aofBoundedReaderCtx *b = ctx;
+    off_t cur = ftello(b->fp);
+    if (cur < 0 || cur >= b->end_pos || (uint64_t)(b->end_pos - cur) < (uint64_t)len) {
+        return 0;
+    }
+    return fread(buf, len, 1, b->fp) == 1 ? len : 0;
+}
+
+static char *aofBoundedFileReadLine(void *ctx, char *buf, int size) {
+    aofBoundedReaderCtx *b = ctx;
+    if (size <= 1) return NULL;
+    off_t cur = ftello(b->fp);
+    if (cur < 0 || cur >= b->end_pos) return NULL;
+    off_t rem = b->end_pos - cur;
+    int max_read = (rem < (off_t)(size - 1)) ? (int)rem : (size - 1);
+    return fgets(buf, max_read + 1, b->fp);
+}
+
+/* Return 1 if all remaining bytes in fp until EOF are NUL (0x00) with no read error. */
+static int aofRemainingBytesAllZero(FILE *fp) {
+    unsigned char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
+        for (size_t i = 0; i < n; i++) {
+            if (buf[i] != 0) return 0;
+        }
+    }
+    return !ferror(fp);
+}
+
+/* Check whether a parse error starting at cmd_pos was caused by a trailing
+ * run of NUL (0x00) bytes extending to EOF (as can happen after an EIO writeback
+ * failure or crash where file size advanced ahead of flushed data blocks).
+ *
+ * Returns 1 only if every byte from the current position to EOF is NUL, there
+ * is at least one trailing NUL byte in [cmd_pos, EOF), and stripping the
+ * trailing NUL suffix leaves either an empty tail or a valid truncated RESP
+ * command/annotation prefix. Leaves fp at EOF on returning 1, or restores
+ * err_pos on returning 0. */
+static int aofIsZeroFilledTail(FILE *fp, off_t cmd_pos) {
+    if (cmd_pos < 0 || ferror(fp)) return 0;
+
+    off_t err_pos = ftello(fp);
+    if (err_pos < cmd_pos) return 0;
+
+    if (!aofRemainingBytesAllZero(fp)) {
+        fseeko(fp, err_pos, SEEK_SET);
+        return 0;
+    }
+
+    off_t eof_pos = ftello(fp);
+    if (eof_pos <= cmd_pos) {
+        fseeko(fp, err_pos, SEEK_SET);
+        return 0;
+    }
+
+    if (fseeko(fp, cmd_pos, SEEK_SET) == -1) return 0;
+    off_t zero_start = cmd_pos;
+    off_t pos = cmd_pos;
+    unsigned char buf[4096];
+    while (pos < err_pos) {
+        size_t to_read = (size_t)((err_pos - pos) < (off_t)sizeof(buf) ? (err_pos - pos) : (off_t)sizeof(buf));
+        size_t n = fread(buf, 1, to_read, fp);
+        if (n == 0) {
+            fseeko(fp, err_pos, SEEK_SET);
+            return 0;
+        }
+        for (size_t i = 0; i < n; i++) {
+            if (buf[i] != 0) zero_start = pos + (off_t)i + 1;
+        }
+        pos += (off_t)n;
+    }
+
+    if (zero_start >= eof_pos) {
+        fseeko(fp, err_pos, SEEK_SET);
+        return 0;
+    }
+
+    if (zero_start == cmd_pos) {
+        fseeko(fp, eof_pos, SEEK_SET);
+        return 1;
+    }
+
+    if (fseeko(fp, cmd_pos, SEEK_SET) == -1) return 0;
+    int first = getc(fp);
+    if (first == '#') {
+        int is_torn = 1;
+        off_t cur = cmd_pos + 1;
+        while (cur < zero_start) {
+            int c = getc(fp);
+            if (c == EOF || c == '\n') {
+                is_torn = 0;
+                break;
+            }
+            cur++;
+        }
+        fseeko(fp, is_torn ? eof_pos : err_pos, SEEK_SET);
+        return is_torn;
+    }
+
+    if (fseeko(fp, cmd_pos, SEEK_SET) == -1) return 0;
+    aofBoundedReaderCtx bctx = {.fp = fp, .end_pos = zero_start};
+    int argc = 0;
+    robj **argv = NULL;
+    respParseResult pr =
+        parseRespCommandFromReader(aofBoundedFileReader, aofBoundedFileReadLine, &bctx, &argc, &argv);
+    if (pr == RESP_PARSE_OK) {
+        for (int i = 0; i < argc; i++) decrRefCount(argv[i]);
+        zfree(argv);
+        fseeko(fp, err_pos, SEEK_SET);
+        return 0;
+    }
+    if (pr == RESP_PARSE_EOF) {
+        fseeko(fp, eof_pos, SEEK_SET);
+        return 1;
+    }
+    fseeko(fp, err_pos, SEEK_SET);
+    return 0;
+}
+
 /* Replay an append log file. On success AOF_OK or AOF_TRUNCATED is returned,
  * otherwise, one of the following is returned:
  * AOF_OPEN_ERR: Failed to open the AOF file.
@@ -1805,6 +1954,7 @@ int loadSingleAppendOnlyFile(char *filename) {
             processEventsWhileBlocked();
             processModuleLoadingProgressEvent(1);
         }
+        off_t cmd_pos = ftello(fp);
         int ch = getc(fp);
         if (ch == EOF) {
             if (feof(fp)) {
@@ -1818,14 +1968,24 @@ int loadSingleAppendOnlyFile(char *filename) {
              * Treat it as a short read. Otherwise the next write would be appended
              * to the torn line, and the next load would fail. */
             if (fgets(buf, sizeof(buf), fp) == NULL || feof(fp)) goto readerr;
+            if (strchr(buf, '\n') == NULL && aofIsZeroFilledTail(fp, cmd_pos)) goto uxeof;
             continue;
         }
         ungetc(ch, fp);
 
         /* Read the next command into the fake client's argv. */
         respParseResult pr = parseRespCommandFromReader(aofFileReader, aofFileReadLine, fp, &argc, &argv);
-        if (pr == RESP_PARSE_EOF) goto readerr;
-        if (pr == RESP_PARSE_FMTERR) goto fmterr;
+        if (pr == RESP_PARSE_EOF) {
+            if (!feof(fp) && !ferror(fp)) {
+                if (aofIsZeroFilledTail(fp, cmd_pos)) goto uxeof;
+                goto fmterr;
+            }
+            goto readerr;
+        }
+        if (pr == RESP_PARSE_FMTERR) {
+            if (aofIsZeroFilledTail(fp, cmd_pos)) goto uxeof;
+            goto fmterr;
+        }
         if (pr == RESP_PARSE_OOM) goto oomerr;
 
         /* Command lookup, validation and execution. Keep MULTI framing (0) so
@@ -3016,7 +3176,8 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
         markRewrittenIncrAofAsHistory(temp_am);
 
         /* Persist our modifications. */
-        if (persistAofManifest(temp_am) == C_ERR) {
+        int persist_ret = persistAofManifest(temp_am);
+        if (persist_ret == C_ERR) {
             bg_unlink(new_base_filepath);
             aofManifestFree(temp_am);
             sdsfree(new_base_filepath);
@@ -3040,9 +3201,15 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
             server.aof_rewrite_base_size = server.aof_current_size;
         }
 
-        /* We don't care about the return value of `aofDelHistoryFiles`, because the history
-         * deletion failure will not cause any problems. */
-        aofDelHistoryFiles();
+        /* Only delete history files once the new manifest is durably synced to
+         * the directory. If fsyncFileDir failed after rename, retain history
+         * files until a subsequent manifest sync succeeds so both old and new
+         * manifests remain recoverable across a crash. */
+        if (persist_ret == C_OK) {
+            /* We don't care about the return value of `aofDelHistoryFiles`, because the history
+             * deletion failure will not cause any problems. */
+            aofDelHistoryFiles();
+        }
 
         server.aof_lastbgrewrite_status = C_OK;
         server.stat_aofrw_consecutive_failures = 0;
