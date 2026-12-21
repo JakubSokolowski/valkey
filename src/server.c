@@ -115,6 +115,7 @@ struct valkeyServer server; /* Server global state */
 /*============================ Internal prototypes ========================== */
 
 static inline int isShutdownInitiated(void);
+static int aofHasDiskError(void);
 int isReadyToShutdown(void);
 int finishShutdown(void);
 const char *replstateToString(int replstate);
@@ -4968,7 +4969,11 @@ int processCommand(client *c) {
     int deny_write_type = writeCommandsDeniedByDiskError();
     if (deny_write_type != DISK_ERROR_TYPE_NONE && (is_write_command || c->cmd->proc == pingCommand)) {
         if (obey_client) {
-            if (!server.repl_ignore_disk_write_error && c->cmd->proc != pingCommand) {
+            /* A failed RDB snapshot doesn't prevent this command from being
+             * persisted when the AOF is enabled and healthy, so it's not a
+             * reason to crash the replica. */
+            int can_persist = server.aof_state != AOF_OFF && !aofHasDiskError();
+            if (!server.repl_ignore_disk_write_error && !can_persist && c->cmd->proc != pingCommand) {
                 serverPanic("Replica was unable to write command to disk.");
             } else {
                 static mstime_t last_log_time_ms = 0;
@@ -5411,6 +5416,20 @@ error:
 
 /*================================== Commands =============================== */
 
+/* Return 1 if the AOF is enabled and its last write or fsync failed, in which
+ * case server.aof_last_write_errno is set to the related error. */
+static int aofHasDiskError(void) {
+    if (server.aof_state == AOF_OFF) return 0;
+    if (server.aof_last_write_status == C_ERR) return 1;
+    /* AOF fsync error. */
+    int aof_bio_fsync_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_acquire);
+    if (aof_bio_fsync_status == C_ERR) {
+        server.aof_last_write_errno = atomic_load_explicit(&server.aof_bio_fsync_errno, memory_order_relaxed);
+        return 1;
+    }
+    return 0;
+}
+
 /* Sometimes the server cannot accept write commands because there is a persistence
  * error with the RDB or AOF file, and the server is configured in order to stop
  * accepting writes in such situation. This function returns if such a
@@ -5425,16 +5444,8 @@ error:
 int writeCommandsDeniedByDiskError(void) {
     if (server.stop_writes_on_bgsave_err && server.saveparamslen > 0 && server.lastbgsave_status == C_ERR) {
         return DISK_ERROR_TYPE_RDB;
-    } else if (server.aof_state != AOF_OFF) {
-        if (server.aof_last_write_status == C_ERR) {
-            return DISK_ERROR_TYPE_AOF;
-        }
-        /* AOF fsync error. */
-        int aof_bio_fsync_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_acquire);
-        if (aof_bio_fsync_status == C_ERR) {
-            server.aof_last_write_errno = atomic_load_explicit(&server.aof_bio_fsync_errno, memory_order_relaxed);
-            return DISK_ERROR_TYPE_AOF;
-        }
+    } else if (aofHasDiskError()) {
+        return DISK_ERROR_TYPE_AOF;
     }
 
     return DISK_ERROR_TYPE_NONE;

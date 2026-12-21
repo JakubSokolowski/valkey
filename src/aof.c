@@ -817,10 +817,23 @@ int openNewIncrAofForAppend(void) {
      * and `server.aof_fd`. */
 
     /* fsync and close old aof_fd if needed. In fsync everysec it's ok to delay
-     * the fsync as long as we grantee it happens, and in fsync always the file
-     * is already synced at this point so fsync doesn't matter. */
+     * the fsync as long as we guarantee it happens. No fsync is needed when:
+     *
+     * 1. We are in AOF_WAIT_REWRITE: the old file is the temporary INCR AOF of
+     *    a failed rewrite. It was already deleted and never was part of the AOF.
+     * 2. The policy is fsync always and the file is already synced.
+     *
+     * In these cases a failure isn't a reason to report the AOF as broken, and
+     * with fsync always no later background fsync would clear that error. */
     if (server.aof_fd != -1) {
-        aof_background_fsync_and_close(server.aof_fd);
+        int discarded = server.aof_state == AOF_WAIT_REWRITE;
+        int synced = server.aof_fsync == AOF_FSYNC_ALWAYS &&
+                     server.aof_last_incr_fsync_offset == server.aof_last_incr_size;
+        if (discarded || synced) {
+            bioCreateCloseJob(server.aof_fd, 0, 1);
+        } else {
+            aof_background_fsync_and_close(server.aof_fd);
+        }
         server.aof_last_fsync = server.mstime;
     }
     server.aof_fd = newfd;

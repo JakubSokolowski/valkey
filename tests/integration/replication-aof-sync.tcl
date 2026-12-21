@@ -393,3 +393,37 @@ tags {"repl external:skip"} {
         }
     }
 }
+
+tags {"repl aof external:skip"} {
+    test "Replica with a failed bgsave but a healthy AOF doesn't crash on replicated writes" {
+        start_server {overrides {save {}}} {
+            set primary [srv 0 client]
+            set primary_host [srv 0 host]
+            set primary_port [srv 0 port]
+
+            start_server {overrides {appendonly yes appendfsync always save {900 1000000}}} {
+                set replica [srv 0 client]
+
+                # Leave a failed bgsave behind while the node is still a primary.
+                $replica config set rdb-key-save-delay 10000000
+                populate 10 key 10 0
+                $replica bgsave
+                catch {exec kill -9 [get_child_pid 0]}
+                $replica config set rdb-key-save-delay 0
+                waitForBgsave $replica
+                assert_equal err [s rdb_last_bgsave_status]
+                assert_error {MISCONF *} {$replica set x y}
+
+                $replica replicaof $primary_host $primary_port
+                wait_replica_online $primary
+                $primary set foo bar
+                wait_for_ofs_sync $primary $replica
+
+                assert_equal bar [$replica get foo]
+                assert_equal err [s rdb_last_bgsave_status]
+                assert_equal ok [s aof_last_write_status]
+                assert_equal 0 [count_log_message 0 "BUG REPORT START"]
+            }
+        }
+    }
+}
