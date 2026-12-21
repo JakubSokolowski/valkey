@@ -1904,6 +1904,14 @@ int loadSingleAppendOnlyFile(char *filename) {
         return AOF_EMPTY;
     }
 
+    /* Drop clean cached pages before reading so we load the true on-disk state
+     * rather than ghost bytes left in the Linux page cache after a prior failed
+     * writeback (where the page is marked clean/uptodate in RAM while its
+     * buffer_head is not uptodate, causing subsequent O_APPEND writes to
+     * re-read disk and leave a permanent NUL hole mid-file). Dirty pages from
+     * an un-fsynced crash are untouched by POSIX_FADV_DONTNEED. */
+    (void)reclaimFilePageCache(fileno(fp), 0, 0);
+
     /* Temporarily disable AOF, to prevent EXEC from feeding a MULTI
      * to the same file we're about to read. */
     server.aof_state = AOF_OFF;
