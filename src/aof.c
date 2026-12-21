@@ -747,6 +747,27 @@ void aofOpenIfNeededOnServerStart(void) {
         exit(1);
     }
 
+    /* Sync the AOF file on startup to persist any truncation done during
+     * loading and clear any stale latched writeback error (errseq/jbd2) left
+     * over from a previous crashed process before accepting new writes. If a
+     * second fsync still fails, the storage is actively failing. */
+    if (fsync(server.aof_fd) == -1) {
+        if (errno == EIO) {
+            serverLog(LL_WARNING,
+                      "Cleared stale AOF fsync error on %s during server start (%s); retrying fsync",
+                      aof_name, strerror(errno));
+            if (fsync(server.aof_fd) == -1) {
+                serverLog(LL_WARNING, "Failed to fsync append-only file %s on server start: %s",
+                          aof_name, strerror(errno));
+                exit(1);
+            }
+        } else {
+            serverLog(LL_WARNING, "Failed to fsync append-only file %s on server start: %s",
+                      aof_name, strerror(errno));
+            exit(1);
+        }
+    }
+
     /* Persist our changes. */
     int ret = persistAofManifest(server.aof_manifest);
     if (ret != C_OK) {
@@ -1388,20 +1409,10 @@ try_fsync:
          * the AOF fsync policy is 'always', we should exit if failed to fsync
          * AOF (see comment next to the exit(1) after write error above). */
         if (valkey_fsync(server.aof_fd) == -1) {
-            int fsync_errno = errno;
-            /* Roll back un-fsynced bytes so failed writeback does not leave an
-             * extended file size with zero-filled blocks on restart. */
-            if (server.aof_last_incr_fsync_offset >= 0 &&
-                server.aof_last_incr_fsync_offset < server.aof_last_incr_size &&
-                ftruncate(server.aof_fd, server.aof_last_incr_fsync_offset) == -1) {
-                serverLog(LL_WARNING,
-                          "Could not truncate AOF file back to last fsynced offset %lld after fsync error: %s",
-                          (long long)server.aof_last_incr_fsync_offset, strerror(errno));
-            }
             serverLog(LL_WARNING,
                       "Can't persist AOF for fsync error when the "
                       "AOF fsync policy is 'always': %s. Exiting...",
-                      strerror(fsync_errno));
+                      strerror(errno));
             exit(1);
         }
         latencyEndMonitor(latency);
