@@ -747,6 +747,14 @@ void aofOpenIfNeededOnServerStart(void) {
         exit(1);
     }
 
+    if (server.aof_fsync == AOF_FSYNC_ALWAYS && valkey_fsync(server.aof_fd) == -1) {
+        serverLog(LL_WARNING,
+                  "Can't persist AOF for fsync error on server start when the "
+                  "AOF fsync policy is 'always': %s. Exiting...",
+                  strerror(errno));
+        exit(1);
+    }
+
     server.aof_last_incr_size = getAppendOnlyFileSize(aof_name, NULL);
     server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
 
@@ -1375,10 +1383,21 @@ try_fsync:
          * the AOF fsync policy is 'always', we should exit if failed to fsync
          * AOF (see comment next to the exit(1) after write error above). */
         if (valkey_fsync(server.aof_fd) == -1) {
+            int sync_errno = errno;
+            /* Roll back the un-fsynced tail so a failed writeback cannot leave
+             * an extended inode size pointing at zero-filled blocks on disk if
+             * the OS clears the dirty bit on the failed page and later commits
+             * the inode metadata (e.g. Linux writeback EIO). */
+            if (server.aof_last_incr_fsync_offset < server.aof_last_incr_size &&
+                ftruncate(server.aof_fd, server.aof_last_incr_fsync_offset) == -1) {
+                serverLog(LL_WARNING,
+                          "Could not truncate un-fsynced AOF tail after fsync error: %s",
+                          strerror(errno));
+            }
             serverLog(LL_WARNING,
                       "Can't persist AOF for fsync error when the "
                       "AOF fsync policy is 'always': %s. Exiting...",
-                      strerror(errno));
+                      strerror(sync_errno));
             exit(1);
         }
         latencyEndMonitor(latency);
