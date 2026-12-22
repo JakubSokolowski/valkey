@@ -1898,7 +1898,7 @@ struct valkeyServer {
     int io_ae_fired_events;                           /* Number of poll events received by the IO thread. */
     rax *errors;                                      /* Errors table */
     volatile sig_atomic_t shutdown_asap;              /* Shutdown ordered by signal handler. */
-    mstime_t shutdown_mstime;                         /* Timestamp to limit graceful shutdown. */
+    mstime_t shutdown_mstime;                         /* Monotonic timestamp (ms) to limit graceful shutdown. */
     int last_sig_received;                            /* Indicates the last SIGNAL received, if any (e.g., SIGINT or SIGTERM). */
     int shutdown_flags;                               /* Flags passed to prepareForShutdown(). */
     int activerehashing;                              /* Incremental rehash in serverCron() */

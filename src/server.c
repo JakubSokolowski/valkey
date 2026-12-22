@@ -115,6 +115,10 @@ struct valkeyServer server; /* Server global state */
 /*============================ Internal prototypes ========================== */
 
 static inline int isShutdownInitiated(void);
+static inline mstime_t shutdownMonotonicMstime(void) {
+    return (mstime_t)(getMonotonicUs() / 1000);
+}
+static void checkChildrenDoneInternal(int allow_pending_fork);
 int isReadyToShutdown(void);
 int finishShutdown(void);
 const char *replstateToString(int replstate);
@@ -1488,7 +1492,7 @@ void exitExecutionUnit(void) {
     --server.execution_nesting;
 }
 
-void checkChildrenDone(void) {
+static void checkChildrenDoneInternal(int allow_pending_fork) {
     int statloc = 0;
     pid_t pid;
 
@@ -1533,9 +1537,15 @@ void checkChildrenDone(void) {
             }
         }
 
-        /* start any pending forks immediately. */
-        replicationStartPendingFork();
+        /* start any pending forks immediately, unless shutting down. */
+        if (allow_pending_fork && !server.shutdown_asap && !isShutdownInitiated()) {
+            replicationStartPendingFork();
+        }
     }
+}
+
+void checkChildrenDone(void) {
+    checkChildrenDoneInternal(1);
 }
 
 static void sumEngineUsedMemory(scriptingEngine *engine, void *context) {
@@ -1640,6 +1650,13 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
      * updated on every event-loop wakeup. */
     run_with_period(1000) updateCachedTime(1);
 
+    /* If a shutdown is pending or initiated, reap any already-finished child
+     * first (without launching new pending forks) so a completed initial AOF
+     * rewrite does not falsely abort shutdown. */
+    if ((server.shutdown_asap || isShutdownInitiated()) && hasActiveChildProcess()) {
+        checkChildrenDoneInternal(0);
+    }
+
     /* We received a SIGTERM or SIGINT, shutting down here in a safe way, as it is
      * not ok doing so inside the signal handler. */
     if (server.shutdown_asap && !isShutdownInitiated()) {
@@ -1651,7 +1668,7 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
 
         if (prepareForShutdown(NULL, shutdownFlags) == C_OK) exit(0);
     } else if (isShutdownInitiated()) {
-        if (server.mstime >= server.shutdown_mstime || isReadyToShutdown()) {
+        if (shutdownMonotonicMstime() >= server.shutdown_mstime || isReadyToShutdown()) {
             if (finishShutdown() == C_OK) exit(0);
             /* Shutdown failed. Continue running. An error has been logged. */
         }
@@ -5165,6 +5182,25 @@ void closeListeningSockets(int unlink_unix_socket) {
  * errors are logged but ignored and C_OK is returned.
  *
  * On success, this function returns C_OK and then it's OK to call exit(0). */
+static int areReplicasReadyToShutdown(void) {
+    if (listLength(server.replicas) == 0) return 1; /* No replicas. */
+
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *replica = listNodeValue(ln);
+        if (replica->repl_data->repl_ack_off != server.primary_repl_offset) return 0;
+    }
+    return 1;
+}
+
+static int isWaitingForInitialAofRewrite(void) {
+    return !(server.shutdown_flags & SHUTDOWN_FORCE) &&
+           server.child_type == CHILD_TYPE_AOF &&
+           server.aof_state == AOF_WAIT_REWRITE;
+}
+
 int prepareForShutdown(client *c, int flags) {
     if (isShutdownInitiated()) return C_ERR;
 
@@ -5187,13 +5223,27 @@ int prepareForShutdown(client *c, int flags) {
     }
     if (server.supervised_mode == SUPERVISED_SYSTEMD) serverCommunicateSystemd("STOPPING=1\n");
 
-    /* If we have any replicas, let them catch up the replication offset before
-     * we shut down, to avoid data loss. */
+    /* Reap any already-exited child (for example, an initial AOF rewrite that
+     * finished between cron ticks) without launching pending forks. */
+    if (hasActiveChildProcess()) {
+        checkChildrenDoneInternal(0);
+    }
+
+    /* If we have lagging replicas or an initial AOF rewrite in progress, allow
+     * a grace period up to shutdown_timeout before finishing shutdown. */
     if (!(flags & SHUTDOWN_NOW) && server.shutdown_timeout != 0 && !isReadyToShutdown()) {
-        server.shutdown_mstime = server.mstime + server.shutdown_timeout * 1000;
-        if (!isPausedActions(PAUSE_ACTION_REPLICA)) sendGetackToReplicas();
+        int waiting_replicas = !areReplicasReadyToShutdown();
+        int waiting_aof = isWaitingForInitialAofRewrite();
+        server.shutdown_mstime = shutdownMonotonicMstime() + (mstime_t)server.shutdown_timeout * 1000;
+        if (waiting_replicas && !isPausedActions(PAUSE_ACTION_REPLICA)) sendGetackToReplicas();
         pauseActions(PAUSE_DURING_SHUTDOWN, LLONG_MAX, PAUSE_ACTIONS_CLIENT_WRITE_SET);
-        serverLog(LL_NOTICE, "Waiting for replicas before shutting down.");
+        if (waiting_replicas && waiting_aof) {
+            serverLog(LL_NOTICE, "Waiting for replicas and initial AOF rewrite before shutting down.");
+        } else if (waiting_aof) {
+            serverLog(LL_NOTICE, "Waiting for initial AOF rewrite before shutting down.");
+        } else {
+            serverLog(LL_NOTICE, "Waiting for replicas before shutting down.");
+        }
         return C_ERR;
     }
 
@@ -5204,20 +5254,12 @@ static inline int isShutdownInitiated(void) {
     return server.shutdown_mstime != 0;
 }
 
-/* Returns 0 if there are any replicas which are lagging in replication which we
- * need to wait for before shutting down. Returns 1 if we're ready to shut
- * down now. */
+/* Returns 0 if there are lagging replicas or an in-progress initial AOF rewrite
+ * which we need to wait for before shutting down. Returns 1 if we're ready to
+ * shut down now. */
 int isReadyToShutdown(void) {
-    if (listLength(server.replicas) == 0) return 1; /* No replicas. */
-
-    listIter li;
-    listNode *ln;
-    listRewind(server.replicas, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        client *replica = listNodeValue(ln);
-        if (replica->repl_data->repl_ack_off != server.primary_repl_offset) return 0;
-    }
-    return 1;
+    if (isWaitingForInitialAofRewrite()) return 0;
+    return areReplicasReadyToShutdown();
 }
 
 static void cancelShutdown(void) {
@@ -6604,7 +6646,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         /* Conditional properties */
         if (isShutdownInitiated()) {
             info = sdscatfmt(info, "shutdown_in_milliseconds:%I\r\n",
-                             (int64_t)(server.shutdown_mstime - commandTimeSnapshot()));
+                             (int64_t)(server.shutdown_mstime - shutdownMonotonicMstime()));
         }
 
         /* get all the listeners information */

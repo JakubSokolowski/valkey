@@ -116,8 +116,9 @@ start_server {tags {"shutdown external:skip"} overrides {save {900 1}}} {
 
 
 start_server {tags {"shutdown external:skip"} overrides {appendonly no}} {
-    test {SHUTDOWN SIGTERM will abort if there's an initial AOFRW - default} {
+    test {SHUTDOWN SIGTERM will abort if there's an initial AOFRW exceeding shutdown-timeout - default} {
         r config set shutdown-on-sigterm default
+        r config set shutdown-timeout 1
         r config set rdb-key-save-delay 10000000
         for {set i 0} {$i < 10} {incr i} {
             r set $i $i
@@ -132,8 +133,66 @@ start_server {tags {"shutdown external:skip"} overrides {appendonly no}} {
 
         set pid [s process_id]
         exec kill -SIGTERM $pid
+        wait_for_log_messages 0 {"*Waiting for initial AOF rewrite before shutting down*"} 0 1000 10
         wait_for_log_messages 0 {"*Writing initial AOF, can't exit*"} 0 1000 10
 
         r config set shutdown-on-sigterm force
+    }
+}
+
+start_server {tags {"shutdown external:skip"} overrides {appendonly no}} {
+    test {SHUTDOWN SIGTERM waits for in-flight initial AOFRW within shutdown-timeout and exits cleanly} {
+        r config set shutdown-on-sigterm default
+        r config set shutdown-timeout 5
+        r config set rdb-key-save-delay 50000
+        for {set i 0} {$i < 5} {incr i} {
+            r set $i $i
+        }
+
+        r config set appendonly yes
+        wait_for_condition 1000 10 {
+            [s aof_rewrite_in_progress] eq 1
+        } else {
+            fail "aof rewrite did not start in time"
+        }
+
+        set pid [s process_id]
+        exec kill -SIGTERM $pid
+        wait_for_log_messages 0 {"*Waiting for initial AOF rewrite before shutting down*"} 0 1000 10
+        wait_for_log_messages 0 {"*Background AOF rewrite finished successfully*"} 0 1000 10
+        wait_for_log_messages 0 {"*ready to exit, bye bye*"} 0 1000 10
+        assert_equal 0 [count_log_message 0 "*Writing initial AOF, can't exit*"]
+    }
+}
+
+start_server {tags {"shutdown external:skip"} overrides {appendonly no}} {
+    test {SHUTDOWN SIGTERM reaps already-finished initial AOFRW child before checking shutdown} {
+        r config set shutdown-on-sigterm default
+        r config set shutdown-timeout 0
+        for {set i 0} {$i < 5} {incr i} {
+            r set $i $i
+        }
+
+        r debug pause-cron 1
+        r config set appendonly yes
+        wait_for_condition 1000 10 {
+            [s aof_rewrite_in_progress] eq 1
+        } else {
+            fail "aof rewrite did not start in time"
+        }
+
+        # Let the fast child finish writing and exit while cron is paused,
+        # reproducing the race where SIGTERM arrives before checkChildrenDone().
+        wait_for_log_messages 0 {"*Fork CoW for AOF rewrite*"} 0 1000 10
+        after 50
+
+        set pid [s process_id]
+        exec kill -SIGTERM $pid
+        after 20
+        r debug pause-cron 0
+
+        wait_for_log_messages 0 {"*Background AOF rewrite finished successfully*"} 0 1000 10
+        wait_for_log_messages 0 {"*ready to exit, bye bye*"} 0 1000 10
+        assert_equal 0 [count_log_message 0 "*Writing initial AOF, can't exit*"]
     }
 }
