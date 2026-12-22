@@ -695,11 +695,47 @@ void aofDelTempIncrAofFile(void) {
     sdsfree(aof_filename);
 }
 
+/* Make the INCR AOF we just loaded durable before treating it as fsynced.
+ *
+ * The dataset was loaded from the page cache, which may hold data that the
+ * previous process wrote but never managed to fsync, e.g. because it exited on
+ * an fsync error under appendfsync always, or was killed before its next
+ * everysec fsync. Clients can read that data as soon as we accept connections,
+ * and read-only commands never trigger an AOF fsync, so a power loss would roll
+ * back state that clients have already observed.
+ *
+ * Under appendfsync always we refuse to start if the fsync fails, the same way
+ * we refuse to keep running when a runtime fsync fails. Under everysec we leave
+ * aof_last_incr_fsync_offset behind so flushAppendOnlyFile retries the fsync. */
+void aofSyncLoadedIncrOnServerStart(void) {
+    if (server.aof_fsync == AOF_FSYNC_NO || server.aof_last_incr_size == 0) {
+        server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
+        return;
+    }
+
+    if (valkey_fsync(server.aof_fd) == -1) {
+        if (server.aof_fsync == AOF_FSYNC_ALWAYS) {
+            serverLog(LL_WARNING,
+                      "Can't persist the loaded AOF for fsync error when the "
+                      "AOF fsync policy is 'always': %s. Exiting...",
+                      strerror(errno));
+            exit(1);
+        }
+        serverLog(LL_WARNING, "Can't fsync the loaded AOF on server start: %s. Will retry.", strerror(errno));
+        server.aof_last_incr_fsync_offset = 0;
+        return;
+    }
+    server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
+    server.aof_last_fsync = server.mstime;
+}
+
 /* Called after `loadDataFromDisk` when the server starts. If `server.aof_state` is
  * 'AOF_ON', It will do three things:
  * 1. Force create a BASE file when the server starts with an empty dataset
  * 2. Open the last opened INCR type AOF for writing, If not, create a new one
  * 3. Synchronously update the manifest file to the disk
+ * 4. Fsync the opened INCR AOF (under everysec a failure is retried later
+ *    instead, see aofSyncLoadedIncrOnServerStart)
  *
  * If any of the above steps fails, the server process will exit.
  */
@@ -748,7 +784,7 @@ void aofOpenIfNeededOnServerStart(void) {
     }
 
     server.aof_last_incr_size = getAppendOnlyFileSize(aof_name, NULL);
-    server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
+    aofSyncLoadedIncrOnServerStart();
 
     if (incr_aof_len) {
         serverLog(LL_NOTICE, "Opening AOF incr file %s on server start", aof_name);

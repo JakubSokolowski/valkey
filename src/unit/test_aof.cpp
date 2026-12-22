@@ -7,6 +7,7 @@
 #include "generated_wrappers.hpp"
 
 #include <string.h>
+#include <unistd.h>
 
 extern "C" {
 #include "functions.h"
@@ -76,4 +77,55 @@ TEST(AofRewriteTest, selectWriteErrorOnSecondDbReleasesIteratorOnce) {
     sdsfree(r.io.buffer.ptr);
     /* A second zfree of the db 0 iterator also subtracts its size twice. */
     EXPECT_EQ(zmalloc_used_memory(), used_before);
+}
+
+/* Startup must not treat the loaded INCR AOF as fsynced unless an fsync of it
+ * succeeded: a previous process may have left unsynced data in the page cache
+ * that clients can read right after the restart. */
+static const char *aof_test_logfile = "";
+
+static void setupAofSyncOnStart(int fd, int fsync_policy, off_t size) {
+    server.logfile = const_cast<char *>(aof_test_logfile);
+    server.verbosity = LL_WARNING;
+    server.aof_fd = fd;
+    server.aof_fsync = fsync_policy;
+    server.aof_last_incr_size = size;
+    server.aof_last_incr_fsync_offset = -1;
+}
+
+TEST(AofSyncOnStartTest, fsyncedIncrIsMarkedDurable) {
+    char path[] = "/tmp/valkey-aof-sync-XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT_NE(fd, -1);
+    ASSERT_EQ(write(fd, "*1\r\n$4\r\nPING\r\n", 14), 14);
+
+    setupAofSyncOnStart(fd, AOF_FSYNC_ALWAYS, 14);
+    aofSyncLoadedIncrOnServerStart();
+    EXPECT_EQ(server.aof_last_incr_fsync_offset, 14);
+
+    close(fd);
+    unlink(path);
+}
+
+TEST(AofSyncOnStartTest, fsyncFailureUnderAlwaysRefusesToStart) {
+    int fds[2];
+    ASSERT_EQ(pipe(fds), 0); /* fsync on a pipe fails with EINVAL. */
+
+    setupAofSyncOnStart(fds[1], AOF_FSYNC_ALWAYS, 14);
+    EXPECT_EXIT(aofSyncLoadedIncrOnServerStart(), ExitedWithCode(1), "");
+
+    close(fds[0]);
+    close(fds[1]);
+}
+
+TEST(AofSyncOnStartTest, fsyncFailureUnderEverysecLeavesIncrPending) {
+    int fds[2];
+    ASSERT_EQ(pipe(fds), 0); /* fsync on a pipe fails with EINVAL. */
+
+    setupAofSyncOnStart(fds[1], AOF_FSYNC_EVERYSEC, 14);
+    aofSyncLoadedIncrOnServerStart();
+    EXPECT_NE(server.aof_last_incr_fsync_offset, server.aof_last_incr_size);
+
+    close(fds[0]);
+    close(fds[1]);
 }
